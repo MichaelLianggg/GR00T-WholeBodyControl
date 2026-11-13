@@ -88,6 +88,53 @@ class RSCamera:
         return rgb_image
 
 
+# ---------------- ComposedCamera (e.g. ZED) ----------------
+class ComposedCamera:
+    """Ego-view frames from the composed camera server (gear_sonic.camera.composed_camera).
+
+    This is the same ZMQ PUB stream (default port 5555) that run_data_exporter.py records,
+    so deploy-time frames get the exact preprocessing the training data had (for the ZED
+    driver: rectified left view, 720p center-cropped to 4:3, resized to 640x480).
+    get_frame() returns BGR, like RSCamera, because the caller converts BGR->RGB.
+    """
+
+    def __init__(self, host="localhost", port=5555, image_key="ego_view", timeout_s=5.0, stale_s=0.5):
+        from gear_sonic.camera.composed_camera import ComposedCameraClientSensor
+
+        self._sensor = ComposedCameraClientSensor(server_ip=host, port=port)
+        self._image_key = image_key
+        self._timeout_s = timeout_s
+        self._stale_s = stale_s
+
+    def get_frame(self):
+        """Newest frame. Raises at once if the newest frame is older than stale_s, or after
+        timeout_s if no frame has arrived at all (startup).
+
+        The sensor hands back its cached message when nothing new arrived, so without the age
+        check a dead camera server would feed the policy the same frozen image forever. Capture
+        times are host-clock seconds, so a camera server on another machine needs synced clocks.
+        """
+        deadline = time.time() + self._timeout_s
+        while True:
+            msg = self._sensor.read()  # newest frame, or the cached one if none arrived
+            if msg is not None and self._image_key in msg.get("images", {}):
+                captured = msg.get("timestamps", {}).get(self._image_key)
+                age = time.time() - captured if captured else 0.0
+                if age > self._stale_s:
+                    raise RuntimeError(
+                        f"No fresh '{self._image_key}' image: the newest one is {age:.2f}s old "
+                        f"(limit {self._stale_s}s); is the camera server still running?"
+                    )
+                rgb = msg["images"][self._image_key]
+                return np.ascontiguousarray(rgb[..., ::-1])
+            if time.time() > deadline:
+                raise RuntimeError(
+                    f"No fresh '{self._image_key}' image from the camera server within "
+                    f"{self._timeout_s}s; check that it is running and reachable."
+                )
+            time.sleep(0.005)
+
+
 # ---------------- RobotStateSubscriber ----------------
 class RobotStateSubscriber:
     """Subscribe to robot state published by g1_deploy_onnx_ref on ZMQ PUB port."""
@@ -174,11 +221,15 @@ class TokenPublisher:
         self._socket.bind(f"tcp://{host}:{port}")
         self._topic = topic
         self._frame_index = 0
+        # ZMQ sockets are not thread-safe; tokens come from the WebSocket thread and
+        # hold/resume commands from the stdin thread.
+        self._lock = threading.Lock()
 
     def send_command(self, start=False, stop=False, planner=False):
         msg = build_command_message(start=start, stop=stop, planner=planner)
-        self._socket.send(msg)
-        print(f"[TokenPublisher] Command: start={start} stop={stop} planner={planner}")
+        with self._lock:
+            self._socket.send(msg)
+        print(f"[TokenPublisher] Command: start={start} stop={stop} planner={planner}", flush=True)
 
     def publish_token(self, action):
         """
@@ -194,7 +245,8 @@ class TokenPublisher:
             "right_hand_joints": action[:, 71:78], # (1, 7)
         }
         msg = pack_pose_message(pose_data, topic=self._topic, version=4)
-        self._socket.send(msg)
+        with self._lock:
+            self._socket.send(msg)
         self._frame_index += 1
 
     def stop(self):
@@ -208,7 +260,8 @@ running.set()
 
 # ---------------- RTCWebSocketClient ----------------
 class RTCWebSocketClient:
-    def __init__(self, server_url, state_subscriber, camera, token_publisher):
+    def __init__(self, server_url, state_subscriber, camera, token_publisher, command_mode="planner",
+                 state_format="stacked", wait_for_start=False):
         self.server_url = server_url
         self._running = True
         self._connected = threading.Event()
@@ -219,6 +272,59 @@ class RTCWebSocketClient:
         self._state_sub = state_subscriber
         self._camera = camera
         self._token_publisher = token_publisher
+
+        # command_mode "stream" follows the zmq_manager handshake used by the PICO streamer:
+        # start in PLANNER mode (robot stands), then switch to STREAMED_MOTION once the first
+        # token has been published; zmq_manager ignores pose-topic tokens in PLANNER mode.
+        self._command_mode = command_mode
+        # "stacked": send (N, Ds) state history (psi_serve_rtc_token-sonic.py on main);
+        # "latest": send the newest (Ds,) state (serve_psi0_sonic.py on psi0-latest expects 1-D).
+        self._state_format = state_format
+        self._mode_lock = threading.Lock()
+        self._streaming = False
+        self._obs_dead = False
+        # wait_for_start: standby until stand(): no start command and no tokens. main() sends
+        # start itself otherwise. Like ']' (stand) then Enter (stream) in the official zmq flow.
+        self._started = not wait_for_start
+        self._holding = wait_for_start
+
+    def stand(self):
+        """Start control in planner mode: the controller leaves its default pose and the planner
+        keeps the robot standing. Policy actions are not sent until resume()."""
+        with self._mode_lock:
+            if self._started:
+                print("[client] Already in control", flush=True)
+                return
+            self._token_publisher.send_command(start=True, stop=False, planner=True)
+            self._started = True
+        print("[client] STAND: control started, the planner holds the robot standing", flush=True)
+
+    def _observation_failed(self, reason):
+        """The observation loop stopped: the server would keep acting on its last observation."""
+        self._obs_dead = True
+        self.hold()
+        print(f"[client] OBSERVATION LOOP STOPPED ({reason}); holding. Restart the policy to continue.", flush=True)
+
+    def hold(self):
+        """Stop driving the robot with policy tokens; in stream mode the planner holds it standing."""
+        with self._mode_lock:
+            self._holding = True
+            # Never start control from here: before stand() the robot must stay in its default pose.
+            if self._command_mode == "stream" and self._started:
+                self._token_publisher.send_command(start=True, stop=False, planner=True)
+            self._streaming = False
+        print("[client] HOLD: policy actions are not sent to the robot", flush=True)
+
+    def resume(self):
+        if self._obs_dead:
+            print("[client] Cannot resume: the observation loop stopped. Restart the policy.", flush=True)
+            return
+        if not self._started:
+            print("[client] Cannot start the policy: the robot is not standing yet (send 'stand' first).", flush=True)
+            return
+        with self._mode_lock:
+            self._holding = False
+        print("[client] RESUME: policy actions will drive the robot again", flush=True)
 
     def execute_action(self, action):
         """
@@ -232,7 +338,15 @@ class RTCWebSocketClient:
         token_qtz = fsq_quantize(token_ori)
 
         action_out = np.concatenate([token_qtz, hand_joints])
-        self._token_publisher.publish_token(action_out)
+        with self._mode_lock:
+            if self._holding:
+                return
+            self._token_publisher.publish_token(action_out)
+            if self._command_mode == "stream" and not self._streaming:
+                # Data first, then the mode switch (same order as the PICO streamer).
+                self._token_publisher.send_command(start=True, stop=False, planner=False)
+                self._streaming = True
+                print("[client] STREAMING: policy actions now drive the robot", flush=True)
 
     def _on_open(self, ws):
         print("[client] Connected!")
@@ -293,6 +407,8 @@ class RTCWebSocketClient:
                     states_list.append(state)
 
                 states_np = np.stack(states_list, axis=0)  # (N, Ds)
+                if self._state_format == "latest":
+                    states_np = states_np[-1]  # (Ds,)
 
                 # Get camera frame
                 frame = self._camera.get_frame()
@@ -322,10 +438,12 @@ class RTCWebSocketClient:
                         self._ws.send(message)
                     else:
                         print("[client] WebSocket not connected, skipping send")
+                        self._observation_failed("WebSocket not connected")
                         break
 
             except Exception as e:
                 print(f"[client] Send error: {e}")
+                self._observation_failed(str(e))
                 break
 
             now = time.perf_counter()
@@ -363,7 +481,9 @@ class RTCWebSocketClient:
 
 # ---------------- Main ----------------
 def main(server_url, zmq_host, zmq_pub_port, zmq_sub_port, zmq_topic, zmq_sub_topic,
-         camera_address, history_length=1):
+         camera_address, history_length=1, camera_type="realsense",
+         camera_host="localhost", camera_port=5555, command_mode="planner", state_format="stacked",
+         wait_for_start=False):
     print("[MAIN] Initializing components...")
 
     # 1. Initialize token publisher (ZMQ PUB, Protocol v4)
@@ -375,14 +495,19 @@ def main(server_url, zmq_host, zmq_pub_port, zmq_sub_port, zmq_topic, zmq_sub_to
     print(f"[MAIN] State subscriber connected to {zmq_host}:{zmq_sub_port}, topic='{zmq_sub_topic}'")
 
     # 3. Initialize camera
-    camera = RSCamera(address=camera_address)
-    print(f"[MAIN] Camera connected to {camera_address}")
+    if camera_type == "composed":
+        camera = ComposedCamera(host=camera_host, port=camera_port)
+        print(f"[MAIN] Subscribed to composed camera server at {camera_host}:{camera_port}")
+    else:
+        camera = RSCamera(address=camera_address)
+        print(f"[MAIN] Camera connected to {camera_address}")
 
     # 4. Wait briefly for ZMQ PUB socket to establish connections
     time.sleep(1.0)
 
-    # 5. Send start command (planner mode for token streaming)
-    token_publisher.send_command(start=True, stop=False, planner=True)
+    # 5. Send start command (planner mode for token streaming); in standby, stand() sends it later
+    if not wait_for_start:
+        token_publisher.send_command(start=True, stop=False, planner=True)
 
     # 6. Wait for first robot state
     print("[MAIN] Waiting for robot state...")
@@ -403,7 +528,12 @@ def main(server_url, zmq_host, zmq_pub_port, zmq_sub_port, zmq_topic, zmq_sub_to
         state_subscriber=state_sub,
         camera=camera,
         token_publisher=token_publisher,
+        command_mode=command_mode,
+        state_format=state_format,
+        wait_for_start=wait_for_start,
     )
+    if wait_for_start:
+        print("[client] STANDBY: the robot is not in control; send 'stand' to start control", flush=True)
 
     def websocket_thread():
         client.run()
@@ -411,6 +541,25 @@ def main(server_url, zmq_host, zmq_pub_port, zmq_sub_port, zmq_topic, zmq_sub_to
 
     t_ws = threading.Thread(target=websocket_thread, daemon=True)
     t_ws.start()
+
+    # Type a command + Enter in this terminal (the deploy console does it through tmux):
+    #   s / stand       start control in planner mode (only with --wait-for-start)
+    #   g / go          start or resume driving the robot with policy actions (same as resume)
+    #   h / hold        stop sending policy actions (stream mode: the planner holds the robot standing)
+    #   r / resume      send policy actions again
+    def stdin_thread():
+        for line in sys.stdin:
+            cmd = line.strip().lower()
+            if cmd in ("s", "stand"):
+                client.stand()
+            elif cmd in ("h", "hold"):
+                client.hold()
+            elif cmd in ("r", "resume", "g", "go"):
+                client.resume()
+            elif cmd:
+                print(f"[MAIN] Unknown command '{cmd}' (s = stand, g = go, h = hold, r = resume)", flush=True)
+
+    threading.Thread(target=stdin_thread, daemon=True).start()
 
     print("[MAIN] Running. Ctrl+C to stop.")
 
@@ -433,11 +582,15 @@ def main(server_url, zmq_host, zmq_pub_port, zmq_sub_port, zmq_topic, zmq_sub_to
     print("[MAIN] Shutting down...")
     client.stop()
 
-    # Send stop command
-    try:
-        token_publisher.send_command(start=False, stop=True, planner=True)
-    except Exception as e:
-        print(f"[MAIN] Error sending stop command: {e}")
+    # Send stop command (damping + controller exit). Skipped if control never started: in standby
+    # the robot is still in its default pose, and stopping the client should not end the controller.
+    if client._started:
+        try:
+            token_publisher.send_command(start=False, stop=True, planner=True)
+        except Exception as e:
+            print(f"[MAIN] Error sending stop command: {e}")
+    else:
+        print("[MAIN] Control was never started; not sending stop to the controller")
 
     state_sub.stop()
     token_publisher.stop()
@@ -463,7 +616,25 @@ if __name__ == "__main__":
     parser.add_argument("--zmq-sub-topic", type=str, default="g1_debug",
                         help="ZMQ topic for robot state subscription")
     parser.add_argument("--camera-address", type=str, default="tcp://192.168.123.164:5558",
-                        help="Camera ZMQ address")
+                        help="Camera ZMQ address (realsense_server.py, used with --camera-type realsense)")
+    parser.add_argument("--camera-type", type=str, choices=["realsense", "composed"],
+                        default="realsense",
+                        help="realsense: REQ/REP realsense_server.py; composed: subscribe to the "
+                             "gear_sonic composed camera server (e.g. ZED), the stream used for recording")
+    parser.add_argument("--camera-host", type=str, default="localhost",
+                        help="Composed camera server host (with --camera-type composed)")
+    parser.add_argument("--camera-port", type=int, default=5555,
+                        help="Composed camera server port (with --camera-type composed)")
+    parser.add_argument("--command-mode", type=str, choices=["planner", "stream"], default="planner",
+                        help="planner: original behaviour (start in planner mode only). stream: for a "
+                             "controller run with --input-type zmq_manager; start in planner mode, then "
+                             "switch to streamed motion after the first token so the tokens are used")
+    parser.add_argument("--wait-for-start", action="store_true",
+                        help="Standby: do not start control until 's'/'stand' is typed, and do not send "
+                             "policy actions until 'g'/'go' (use with --command-mode stream)")
+    parser.add_argument("--state-format", type=str, choices=["stacked", "latest"], default="stacked",
+                        help="stacked: send the (N, Ds) state history (main's psi_serve_rtc_token-sonic.py). "
+                             "latest: send only the newest (Ds,) state (psi0-latest's serve_psi0_sonic.py)")
     parser.add_argument("--instruction", type=str, default=None,
                         help="Task instruction for VLA policy")
     parser.add_argument("--state-history-length", type=int, default=1,
@@ -484,4 +655,10 @@ if __name__ == "__main__":
         zmq_sub_topic=args.zmq_sub_topic,
         camera_address=args.camera_address,
         history_length=args.state_history_length,
+        camera_type=args.camera_type,
+        camera_host=args.camera_host,
+        camera_port=args.camera_port,
+        command_mode=args.command_mode,
+        state_format=args.state_format,
+        wait_for_start=args.wait_for_start,
     )
