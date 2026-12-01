@@ -8,6 +8,14 @@
 
 cd "$(dirname "$0")"
 
+# Thor needs CUDA 13 and the full TensorRT 10.13 TAR, including builder resources.
+# The legacy Jetson path below stages system TensorRT and targets CUDA 12.4.
+if [[ "$(uname -m)" == "aarch64" ]] && \
+   { [[ "${IS_THOR:-false}" == true ]] || grep -aq Thor /proc/device-tree/model 2>/dev/null; }; then
+    echo "Thor detected: using CUDA 13 / TensorRT 10.13 (ZMQ; ROS2 not included)."
+    exec bash ./run-thor-dev.sh "$@"
+fi
+
 # Parse arguments
 BUILD_CUDAGL=false
 FORCE_REBUILD=false

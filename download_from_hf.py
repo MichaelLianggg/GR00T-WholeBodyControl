@@ -18,8 +18,10 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ID = "nvidia/GEAR-SONIC"
@@ -218,7 +220,19 @@ def download_file(hf_hub_download, repo_id, hf_filename, local_dest, token=None)
         token=token,
     )
     local_dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(cached, local_dest)
+    # Hub cache files can be read-only. Replace the destination atomically so
+    # an earlier read-only copy can be updated without modifying the cache or
+    # leaving a partial model behind if copying fails.
+    with tempfile.NamedTemporaryFile(
+        dir=local_dest.parent, prefix=f".{local_dest.name}.", delete=False
+    ) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        shutil.copy2(cached, temporary_path)
+        temporary_path.chmod(stat.S_IMODE(temporary_path.stat().st_mode) | stat.S_IWUSR)
+        os.replace(temporary_path, local_dest)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     print(f"  -> {local_dest}")
 
 

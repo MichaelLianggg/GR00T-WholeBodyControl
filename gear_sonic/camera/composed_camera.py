@@ -11,7 +11,7 @@ Usage (on robot)::
         --ego-view-device-id 18443010E1ABC12300 \\
         --port 5555
 
-Supported camera types: ``oak``, ``oak_mono``, ``realsense``,
+Supported camera types: ``oak``, ``oak_mono``, ``realsense``, ``zed``,
 ``usb``, or a path to an ``.mp4`` file for replay testing.
 
 Run ``python -m gear_sonic.camera.composed_camera --help`` for all options.
@@ -56,7 +56,7 @@ class ComposedCameraConfig:
     """Camera type for ego view: oak, oak_mono, realsense, zed, usb, or None."""
 
     ego_view_device_id: str | None = None
-    """Device ID for ego view camera (OAK MxID, RealSense serial, USB /dev/video index)."""
+    """Device ID for ego view camera (OAK MxID, RealSense serial, ZED serial, USB /dev/video index)."""
 
     head_camera: str | None = None
     """Camera type for head view."""
@@ -77,7 +77,8 @@ class ComposedCameraConfig:
     """Device ID for right wrist camera."""
 
     fps: int = 30
-    """Publish rate.  OAK cameras run at 30 FPS; lower values add latency."""
+    """Publish rate.  OAK cameras run at 30 FPS; lower values add latency.
+    ZED cameras also capture at this rate (15/30/60 at HD720)."""
 
     run_as_server: bool = True
     """Run as ZMQ PUB server (set False for in-process usage)."""
@@ -383,6 +384,14 @@ class ComposedCameraSensor(Sensor, SensorServer):
 
             print(f"Initializing Replay Dummy Sensor for camera type: {camera_type}")
             return ReplayDummySensor(video_path=camera_type)
+
+        elif camera_type == "zed":
+            from gear_sonic.camera.drivers.zed import ZEDConfig, ZEDSensor
+
+            zed_config = ZEDConfig()
+            zed_config.fps = self.config.fps
+            print(f"Initializing ZED sensor for camera type: {camera_type}")
+            return ZEDSensor(config=zed_config, mount_position=mount_position, device_id=device_id)
 
         elif camera_type == "usb":
             from gear_sonic.camera.drivers.usb_camera import USBCameraConfig, USBCameraSensor
