@@ -17,7 +17,23 @@ stop anything. Run `tmux attach -t sonic` on Thor to watch or type into any wind
 
 ## Install (on your PC)
 
-Python 3.9 or newer on Windows, Ubuntu, or macOS. Copy the `teleop_console/` folder to your PC, then:
+Copy the `teleop_console/` folder to your PC.
+
+**Windows, no setup:** double-click **`run_console.bat`**. The first time, it installs
+[uv](https://docs.astral.sh/uv/) (one small program in your user folder) and uv downloads Python,
+Qt (PySide6-Essentials) and paramiko into its own cache. This needs internet once and a few hundred MB;
+later starts are immediate. Nothing is installed system-wide and no virtual environment is created by hand.
+
+**Linux / macOS, no setup:** install uv once (`curl -LsSf https://astral.sh/uv/install.sh | sh`), then:
+
+```bash
+uv run teleop_console/teleop_console.py
+```
+
+The dependencies are declared at the top of `teleop_console.py` (PEP 723), so `uv run` prepares them
+automatically.
+
+**With your own Python** (3.9 or newer):
 
 ```bash
 cd teleop_console
@@ -67,10 +83,31 @@ Also:
    server on PC2; the gripper state check then starts on Thor (or click **Check**). Green means the
    service runs and gripper state arrives. Red means the grippers will not move and gripper data would
    be recorded as 0. **Stop all** leaves the PC2 service running; use **Stop service** to stop it.
-7. **Camera**: click **Start** (ZED by default). Use **Camera preview** to aim it.
+7. **Camera**: click **Start** (ZED by default). Use **Camera preview** to aim it; its dropdown switches
+   between the ego view and the wrist cameras.
 8. **Recording**: enter the task prompt and click **Start**. Then use **Start episode / Stop and save
    episode** and **Discard episode**, or Left Grip + A / B on the PICO.
 9. **Finish**: stop and save the current episode, raise the gantry, then click **Stop all**.
+
+## Wrist cameras
+
+The recorder can store a left and a right wrist view (`observation.images.left_wrist` /
+`right_wrist`, 640x480) next to the ego view. Both wrist cameras must be present while recording.
+
+1. Plug both cameras into Thor (directly or through a USB hub). Cameras that report their own ID
+   (for example `usb-JSK-WDR_0001_0001`) are listed by that ID (`/dev/v4l/by-id/...`), so left and
+   right stay correct even if you swap ports. Identical cameras without an ID are listed by USB port
+   (`/dev/v4l/by-path/...`); then keep each camera in the same port, because `/dev/videoN` numbers
+   change across reboots. Put the RealSense / ego camera on a USB 3 port if you can.
+2. **Settings > Camera**: set **Left wrist camera** and **Right wrist camera** to `usb` (ordinary
+   UVC webcams) and pick each **device** from the dropdown, which lists the cameras Thor detects
+   (hover an entry to see its USB port). Tick **Recording > Record wrist cameras**, then **Save settings**.
+3. Stop and start the camera in the **Camera** row, which then shows which camera is used for each wrist.
+4. Check both views in **Camera preview**. If left and right are swapped, swap the two devices in
+   Settings (or the cables) and restart the camera.
+
+USB webcams are requested in MJPEG (less USB bandwidth) at 640x480; frames of another size are
+center-cropped and resized to 640x480.
 
 ## E-stop
 

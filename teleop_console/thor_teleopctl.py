@@ -64,7 +64,19 @@ DEFAULTS = {
         "kp_scale": "4,10=1.5",
         "kd_scale": "4,10=1.5",
     },
-    "camera": {"type": "zed", "device_id": "", "fps": 30, "port": 5555, "host": "127.0.0.1"},
+    "camera": {
+        "type": "zed",
+        "device_id": "",
+        "fps": 30,
+        "port": 5555,
+        "host": "127.0.0.1",
+        # Wrist cameras: type "none" = not used. USB devices are /dev/video indices or
+        # /dev/v4l/by-path/...-video-index0 paths (stable per physical port).
+        "left_wrist_type": "none",
+        "left_wrist_device": "",
+        "right_wrist_type": "none",
+        "right_wrist_device": "",
+    },
     "recorder": {
         "task_prompt": "demo",
         "output_dir": "~/sonic_recordings",
@@ -388,6 +400,12 @@ def start_component(cfg, name):
         ]
         if c.get("device_id"):
             argv += ["--ego-view-device-id", str(c["device_id"])]
+        for side in ("left", "right"):
+            wrist_type = c.get("%s_wrist_type" % side) or "none"
+            if wrist_type != "none":
+                argv += ["--%s-wrist-camera" % side, wrist_type]
+                if c.get("%s_wrist_device" % side):
+                    argv += ["--%s-wrist-device-id" % side, str(c["%s_wrist_device" % side])]
         return launch(cfg, name, repo, argv)
 
     if name == "recorder":
@@ -537,7 +555,49 @@ def usb_cameras():
             found.append("ZED: " + product)
         elif vendor == "03e7":
             found.append("OAK: " + (product or "Movidius"))
+        elif vendor == "8086" and "RealSense" in product:
+            found.append("RealSense: " + product.replace("Intel(R) RealSense(TM) ", ""))
     return sorted(set(found))
+
+
+def video_devices():
+    """USB webcams for the wrist-camera choices, keyed by their stable per-port path.
+
+    RealSense nodes are left out (the RealSense driver opens those cameras itself), and
+    each /dev/videoN is listed once even though udev gives it two by-path names
+    (legacy "usb-0:..." and newer "usbv2-0:...").
+    """
+    base = "/dev/v4l/by-path"
+    by_dev = {}
+    if not os.path.isdir(base):
+        return []
+    for name in sorted(os.listdir(base)):
+        if not name.endswith("-video-index0"):
+            continue
+        path = os.path.join(base, name)
+        dev = os.path.realpath(path)
+        label = read_text("/sys/class/video4linux/%s/name" % os.path.basename(dev))
+        if "RealSense" in label:
+            continue
+        usb_port = re.search(r"usb(?:v2)?-\d+:([\d.]+):", name)
+        entry = {"path": path, "dev": dev, "name": label, "usb_port": usb_port.group(1) if usb_port else ""}
+        if dev not in by_dev or "usbv2-" in by_dev[dev]["path"]:
+            by_dev[dev] = entry  # prefer the legacy name, which older udev versions also create
+    # A /dev/v4l/by-id name follows the camera itself (vendor/product/serial), so it survives
+    # moving a camera to another port. Use it only when every camera has its own; identical
+    # cameras without serial numbers share one name, and then the per-port path is the only
+    # reliable choice.
+    by_id = {}
+    id_base = "/dev/v4l/by-id"
+    if os.path.isdir(id_base):
+        for name in os.listdir(id_base):
+            if name.endswith("-video-index0"):
+                by_id[os.path.realpath(os.path.join(id_base, name))] = os.path.join(id_base, name)
+    if by_dev and all(dev in by_id for dev in by_dev):
+        for dev, entry in by_dev.items():
+            entry["port_path"] = entry["path"]
+            entry["path"] = by_id[dev]
+    return sorted(by_dev.values(), key=lambda d: d["usb_port"])
 
 
 def session_info(path):
@@ -638,6 +698,7 @@ def status(cfg):
         "ips": addrs,
         "pico": {"headset_peers": peers},
         "cameras": usb_cameras(),
+        "video_devices": video_devices(),
         "recorder": recorder,
         "dex1": dex1_status(comps["dex1_monitor"]["running"]),
         "controller_container": bool(
@@ -785,8 +846,11 @@ def dex1_monitor_worker(iface):
         time.sleep(0.25)
 
 
-def preview_worker(host, port, fps):
-    """Stream the camera server's ego_view JPEGs to stdout: [swap:u8][len:u32][jpeg]."""
+def preview_worker(host, port, fps, key="ego_view"):
+    """Stream one camera's JPEGs from the camera server to stdout: [swap:u8][len:u32][jpeg].
+
+    key: ego_view, left_wrist or right_wrist.  An empty frame means that view is not published.
+    """
     import msgpack
     import zmq
 
@@ -803,8 +867,10 @@ def preview_worker(host, port, fps):
         try:
             msg = msgpack.unpackb(sub.recv(), raw=False)
             images = msg.get("images", {})
-            key = "ego_view" if "ego_view" in images else next(iter(images), None)
-            img = images.get(key) if key else None
+            name = key
+            if name not in images and key == "ego_view":
+                name = next(iter(images), None)  # single-camera servers may use another key
+            img = images.get(name) if name else None
             if isinstance(img, str):  # base64 JPEG encoded from an RGB array
                 frame, swap = base64.b64decode(img), 1
             elif isinstance(img, (bytes, bytearray)):  # on-device MJPEG, true colors
@@ -818,12 +884,13 @@ def preview_worker(host, port, fps):
         time.sleep(max(0.0, period - (time.time() - t0)))
 
 
-def preview(cfg, fps):
+def preview(cfg, fps, key="ego_view"):
     c = cfg["camera"]
     for venv in (".venv_camera", ".venv_data_collection"):
         py = os.path.join(cfg["repo"], venv, "bin", "python")
         if os.path.exists(py):
-            os.execv(py, [py, "-u", os.path.abspath(__file__), "_preview", c["host"], str(c["port"]), str(fps)])
+            argv = [py, "-u", os.path.abspath(__file__), "_preview", c["host"], str(c["port"]), str(fps), key]
+            os.execv(py, argv)
     raise CtlError("no venv with pyzmq/msgpack found for preview")
 
 
@@ -855,12 +922,14 @@ def main():
     s.add_argument("--limit", type=int, default=50)
     s = sub.add_parser("preview")
     s.add_argument("--fps", type=float, default=8)
+    s.add_argument("--key", default="ego_view", choices=["ego_view", "left_wrist", "right_wrist"])
     sub.add_parser("config")
     sub.add_parser("_keypub")
     s = sub.add_parser("_preview")
     s.add_argument("host")
     s.add_argument("port", type=int)
     s.add_argument("fps", type=float)
+    s.add_argument("key", nargs="?", default="ego_view")
     s = sub.add_parser("_dex1mon")
     s.add_argument("iface")
     args = p.parse_args()
@@ -868,7 +937,7 @@ def main():
     if args.cmd == "_keypub":
         return keypub_worker()
     if args.cmd == "_preview":
-        return preview_worker(args.host, args.port, args.fps)
+        return preview_worker(args.host, args.port, args.fps, args.key)
     if args.cmd == "_dex1mon":
         return dex1_monitor_worker(args.iface)
 
@@ -896,7 +965,7 @@ def main():
             elif args.cmd == "sessions":
                 result = sessions(cfg, args.limit)
             elif args.cmd == "preview":
-                return preview(cfg, args.fps)
+                return preview(cfg, args.fps, args.key)
             elif args.cmd == "config":
                 result = cfg
         result.setdefault("ok", True)

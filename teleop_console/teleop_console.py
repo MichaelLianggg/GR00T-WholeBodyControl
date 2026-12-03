@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["PySide6-Essentials>=6.5", "paramiko>=3.0"]
+# ///
 """SONIC teleop console: run on your PC, control the G1 teleop stack on Thor over SSH.
+
+    uv run teleop_console/teleop_console.py          # no setup: uv fetches Python + deps
+    (Windows: double-click teleop_console/run_console.bat)
+
+or, with your own Python:
 
     pip install -r teleop_console/requirements.txt
     python teleop_console/teleop_console.py
@@ -73,7 +82,17 @@ DEFAULT_SETTINGS = {
             "kd_scale": "4,10=1.5",
             "auto_confirm": True,
         },
-        "camera": {"type": "zed", "device_id": "", "fps": 30, "port": 5555, "host": "127.0.0.1"},
+        "camera": {
+            "type": "zed",
+            "device_id": "",
+            "fps": 30,
+            "port": 5555,
+            "host": "127.0.0.1",
+            "left_wrist_type": "none",
+            "left_wrist_device": "",
+            "right_wrist_type": "none",
+            "right_wrist_device": "",
+        },
         "recorder": {
             "task_prompt": "pick up the cup",
             "output_dir": "~/sonic_recordings",
@@ -110,6 +129,10 @@ PC2_SETTINGS_SPEC = [
         ],
     ),
 ]
+
+# RealSense is left out: its driver only opens the first RealSense, which is the ego camera.
+WRIST_CAMERA_TYPES = ["none", "usb", "zed", "oak"]
+WRIST_VIEWS = (("ego_view", "Ego view"), ("left_wrist", "Left wrist"), ("right_wrist", "Right wrist"))
 
 # (path inside settings["thor"], label, kind)
 SETTINGS_SPEC = [
@@ -155,6 +178,10 @@ SETTINGS_SPEC = [
             (("camera", "fps"), "FPS", ("int", 1, 120)),
             (("camera", "port"), "Port", ("int", 1, 65535)),
             (("camera", "host"), "Camera server IP (127.0.0.1 = Thor)", "str"),
+            (("camera", "left_wrist_type"), "Left wrist camera", ("choice", WRIST_CAMERA_TYPES)),
+            (("camera", "left_wrist_device"), "Left wrist device (USB port)", "device"),
+            (("camera", "right_wrist_type"), "Right wrist camera", ("choice", WRIST_CAMERA_TYPES)),
+            (("camera", "right_wrist_device"), "Right wrist device (USB port)", "device"),
         ],
     ),
     (
@@ -163,7 +190,7 @@ SETTINGS_SPEC = [
             (("recorder", "output_dir"), "Output directory (on Thor)", "str"),
             (("recorder", "dataset_name"), "Session name (empty = timestamp)", "str"),
             (("recorder", "frequency"), "Sample rate (Hz)", ("int", 1, 200)),
-            (("recorder", "wrist_cameras"), "Record wrist cameras", "bool"),
+            (("recorder", "wrist_cameras"), "Record wrist cameras (needs both wrist cameras)", "bool"),
             (("recorder", "tts"), "Voice prompts (Thor speaker)", "bool"),
         ],
     ),
@@ -293,6 +320,7 @@ class Console(QMainWindow):
         self._logs_busy = False
         self._reconnecting = False
         self._auto_confirm = None  # {"log": basename of the controller run's log, "deadline": t}
+        self._device_sig = None  # last list of USB camera paths shown in the wrist dropdowns
         self.pc2_state = None  # {"running", "processes"} or {"error"}; None = not checked
         self._pc2_busy = False
         self._pc2_password = ""  # asked once per session when no password is saved
@@ -463,7 +491,7 @@ class Console(QMainWindow):
             "Confirm deploy", self.on_confirm_deploy, "Answers Y to deploy.sh's 'Proceed with deployment?' prompt"
         )
         self.ctrl_stop = self.row_ctrl.add_button("Stop", self.on_stop_controller)
-        self.row_dex1 = StepRow(5, "Dex1 grippers (gripper service on PC2)")
+        self.row_dex1 = StepRow(5, "Dex1 grippers")
         self.dex1_svc_start = self.row_dex1.add_button(
             "Start service", self.on_dex1_service_start, "SSH to PC2 through Thor and start the gripper server"
         )
@@ -550,12 +578,17 @@ class Console(QMainWindow):
         w = QWidget()
         col = QVBoxLayout(w)
         row = QHBoxLayout()
+        self.preview_view = QComboBox()
+        for key, title in WRIST_VIEWS:
+            self.preview_view.addItem(title, key)
+        self.preview_view.currentIndexChanged.connect(self._on_preview_view_changed)
         self.preview_btn = QPushButton("Start preview")
         self.preview_btn.clicked.connect(self.toggle_preview)
         self.preview_info = QLabel(
             "Shows the Thor camera server (port 5555) over SSH at about 8 fps, for aiming the camera"
         )
         self.preview_info.setStyleSheet("color:#5f6368;")
+        row.addWidget(self.preview_view)
         row.addWidget(self.preview_btn)
         row.addWidget(self.preview_info, 1)
         col.addLayout(row)
@@ -611,6 +644,15 @@ class Console(QMainWindow):
                     widget = QCheckBox()
                     widget.setChecked(bool(value))
                     key = "bool"
+                elif kind == "device":
+                    # Filled with the cameras Thor detects; free text is allowed too.
+                    widget = QComboBox()
+                    widget.setEditable(True)
+                    widget.setInsertPolicy(QComboBox.NoInsert)
+                    widget.setMinimumContentsLength(28)
+                    widget.lineEdit().setPlaceholderText("/dev/v4l/by-path/...-video-index0 or /dev/video index")
+                    widget.setCurrentText(str(value))
+                    key = "choice"
                 elif kind[0] == "int":
                     widget = QSpinBox()
                     widget.setRange(kind[1], kind[2])
@@ -813,6 +855,7 @@ class Console(QMainWindow):
         self._update_streamer()
         self._update_controller(s)
         self._update_dex1(s)
+        self._refresh_device_choices(s)
         self._update_camera(s)
         self._update_recorder(s)
 
@@ -965,9 +1008,58 @@ class Console(QMainWindow):
     def _camera_local(self):
         return self._thor()["camera"]["host"] in ("127.0.0.1", "localhost")
 
+    def _wrist_summary(self, s):
+        cam = self._thor()["camera"]
+        known = {}
+        for d in s.get("video_devices") or []:
+            known[d["path"]] = known[d["dev"]] = d
+            if d.get("port_path"):
+                known[d["port_path"]] = d  # settings saved with the per-port path still match
+        parts = []
+        for side in ("left", "right"):
+            kind = cam.get("%s_wrist_type" % side, "none")
+            device = str(cam.get("%s_wrist_device" % side) or "")
+            if kind == "none":
+                parts.append("%s: off" % side)
+            elif device in known:
+                d = known[device]
+                parts.append("%s: %s @ USB %s (%s)" % (side, kind, d["usb_port"] or "?", d["name"]))
+            elif kind == "usb" and device.startswith("/dev/"):
+                parts.append("%s: %s, %s NOT FOUND (unplugged or other port?)" % (side, kind, device))
+            else:
+                parts.append("%s: %s %s" % (side, kind, device or "(first device)"))
+        detected = ", ".join("%s @ USB %s" % (d["name"], d["usb_port"] or "?") for d in s.get("video_devices") or [])
+        return "Wrist cameras: %s · USB cameras on Thor: %s" % (" · ".join(parts), detected or "none")
+
+    def _refresh_device_choices(self, s):
+        """Offer the USB cameras Thor detects in the wrist device dropdowns."""
+        devices = s.get("video_devices") or []
+        signature = tuple(d["path"] for d in devices)
+        if signature == self._device_sig:
+            return
+        self._device_sig = signature
+        for side in ("left", "right"):
+            _, combo = self.setting_widgets[("thor", ("camera", "%s_wrist_device" % side))]
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            for d in devices:
+                combo.addItem(d["path"])
+                combo.setItemData(
+                    combo.count() - 1, "%s · USB port %s · %s" % (d["name"], d["usb_port"], d["dev"]), Qt.ToolTipRole
+                )
+            combo.setCurrentText(current)
+            combo.blockSignals(False)
+
+    def _on_preview_view_changed(self):
+        if self._preview_chan:  # switch the running preview to the chosen camera
+            self.stop_preview()
+            self.toggle_preview()
+
     def _update_camera(self, s):
         c = self.comp("camera")
-        cams = ", ".join(s["cameras"]) or "no ZED / OAK detected"
+        cams = ", ".join(s["cameras"]) or "no ZED / OAK / RealSense detected"
+        cams += "\n" + self._wrist_summary(s)
         if not self._camera_local():
             self.row_cam.set_state(
                 "info", "Camera server runs on %s (not managed by this console)" % self._thor()["camera"]["host"]
@@ -1160,6 +1252,17 @@ class Console(QMainWindow):
             notes.append("• The controller is not running: the recorder will wait for controller data.")
         if self._camera_local() and not self.comp("camera")["running"]:
             notes.append("• The camera is not running.")
+        cam, rec = self._thor()["camera"], self._thor()["recorder"]
+        wrists_set = [cam.get("%s_wrist_type" % side, "none") != "none" for side in ("left", "right")]
+        if rec["wrist_cameras"] and not all(wrists_set):
+            notes.append(
+                "• 'Record wrist cameras' is on, but the left and right wrist cameras are not both set under "
+                "Settings > Camera. The recorder fails when a wrist image is missing."
+            )
+        elif all(wrists_set) and not rec["wrist_cameras"]:
+            notes.append(
+                "• Wrist cameras are set up, but 'Record wrist cameras' is off: only the ego view is recorded."
+            )
         if self._thor()["controller"]["hand_type"] == "dex1" and not self._dex1_ok():
             notes.append("• No Dex1 gripper state (check dex1_1_service on PC2). Gripper data would be recorded as 0.")
         if notes and not self._ask("Start recording", "\n".join(notes) + "\n\nStart anyway?"):
@@ -1451,7 +1554,7 @@ class Console(QMainWindow):
             self.show_error("Not connected")
             return
         try:
-            chan = self.remote.open_preview(fps=8)
+            chan = self.remote.open_preview(fps=8, key=self.preview_view.currentData())
         except Exception as e:
             self.show_error("Could not open the preview: %s" % e)
             return
@@ -1490,7 +1593,10 @@ class Console(QMainWindow):
     def _on_frame(self, data, swap):
         if not data:
             self.preview_label.setPixmap(QPixmap())
-            self.preview_label.setText("No image (is the camera server running?)")
+            self.preview_label.setText(
+                "No %s image (is the camera server running, and is this camera set up?)"
+                % self.preview_view.currentText().lower()
+            )
             return
         image = QImage.fromData(data, "JPG")
         if image.isNull():

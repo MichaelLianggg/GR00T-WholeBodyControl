@@ -318,10 +318,10 @@ class Remote:
     # ------------------------------------------------------------------
     # Camera preview stream
     # ------------------------------------------------------------------
-    def open_preview(self, fps=8):
+    def open_preview(self, fps=8, key="ego_view"):
         chan = self.client.get_transport().open_session(timeout=5)
         chan.settimeout(5.0)
-        chan.exec_command("python3 %s preview --fps %s" % (shlex.quote(self.ctl_path), fps))
+        chan.exec_command("python3 %s preview --fps %s --key %s" % (shlex.quote(self.ctl_path), fps, shlex.quote(key)))
         return chan
 
 

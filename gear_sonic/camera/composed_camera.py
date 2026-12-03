@@ -56,7 +56,8 @@ class ComposedCameraConfig:
     """Camera type for ego view: oak, oak_mono, realsense, zed, usb, or None."""
 
     ego_view_device_id: str | None = None
-    """Device ID for ego view camera (OAK MxID, RealSense serial, ZED serial, USB /dev/video index)."""
+    """Device ID for ego view camera (OAK MxID, RealSense serial, ZED serial, USB /dev/video index
+    or path such as /dev/v4l/by-path/...-video-index0)."""
 
     head_camera: str | None = None
     """Camera type for head view."""
@@ -68,13 +69,13 @@ class ComposedCameraConfig:
     """Camera type for left wrist view."""
 
     left_wrist_device_id: str | None = None
-    """Device ID for left wrist camera."""
+    """Device ID for left wrist camera (same formats as ego_view_device_id)."""
 
     right_wrist_camera: str | None = None
     """Camera type for right wrist view."""
 
     right_wrist_device_id: str | None = None
-    """Device ID for right wrist camera."""
+    """Device ID for right wrist camera (same formats as ego_view_device_id)."""
 
     fps: int = 30
     """Publish rate.  OAK cameras run at 30 FPS; lower values add latency.
@@ -116,6 +117,7 @@ class ComposedCameraSensor(Sensor, SensorServer):
         self.error_events: dict[str, threading.Event] = {}
         self.error_messages: dict[str, str] = {}
         self._observation_spaces: dict[str, Any] = {}
+        self._pending_frames: dict[str, Any] = {}  # newest frame per camera since the last send
 
         camera_configs = self._get_camera_configs()
 
@@ -397,11 +399,10 @@ class ComposedCameraSensor(Sensor, SensorServer):
             from gear_sonic.camera.drivers.usb_camera import USBCameraConfig, USBCameraSensor
 
             usb_config = USBCameraConfig()
-            device_idx = int(device_id) if device_id else 0
-            print(f"Initializing USB camera for type: {camera_type}, device: {device_idx}")
-            return USBCameraSensor(
-                config=usb_config, mount_position=mount_position, device_index=device_idx
-            )
+            usb_config.fps = self.config.fps
+            # device_id: /dev/video index, or a path such as /dev/v4l/by-path/...-video-index0
+            print(f"Initializing USB camera for type: {camera_type}, device: {device_id or 0}")
+            return USBCameraSensor(config=usb_config, mount_position=mount_position, device=device_id)
 
         else:
             raise ValueError(f"Unsupported camera type: {camera_type}")
@@ -415,18 +416,22 @@ class ComposedCameraSensor(Sensor, SensorServer):
                 raise RuntimeError(error_msg)
 
     def read(self):
-        """Read frames from all cameras. Returns None unless ALL cameras have frames."""
-        self._check_for_errors()
+        """Return one frame per camera once every camera has produced a new frame.
 
-        expected_cameras = set(self.camera_queues.keys())
-        message = {}
+        Frames that arrive while another camera is still pending are kept (newest
+        wins) instead of being dropped, so several independently clocked cameras
+        publish at their own frame rate rather than a fraction of it. Returns None
+        until every camera has a new frame.
+        """
+        self._check_for_errors()
 
         for mount_position, camera_queue in self.camera_queues.items():
             frame = self._get_latest_from_queue(camera_queue)
             if frame is not None:
-                message[mount_position] = frame
+                self._pending_frames[mount_position] = frame
 
-        if set(message.keys()) == expected_cameras:
+        if set(self._pending_frames) == set(self.camera_queues):
+            message, self._pending_frames = self._pending_frames, {}
             return message
         return None
 
